@@ -85,6 +85,9 @@ class FluentAffiliate_Manager {
 		// Handle payment status transitions (e.g. pending → completed, completed → refunded).
 		add_action('wu_transition_payment_status', [$this, 'handle_payment_status_change'], 10, 3);
 
+		// Mark the latest completed payment as recurring after a membership renewal.
+		add_action('wu_membership_post_renew', [$this, 'handle_membership_renewal'], 10, 3);
+
 		// Admin UI: affiliate assignment section on membership edit page.
 		add_filter('wu_membership_options_sections', [$this, 'add_membership_affiliate_section'], 30, 2);
 
@@ -126,7 +129,7 @@ class FluentAffiliate_Manager {
 			return;
 		}
 
-		$transaction_type = $payment->get_transaction_type();
+		$transaction_type = $this->get_payment_transaction_type($payment);
 
 		if ('renewal' === $transaction_type) {
 			$this->fire_renewal_commission($payment, $membership);
@@ -137,6 +140,28 @@ class FluentAffiliate_Manager {
 	}
 
 	/**
+	 * Resolve a payment transaction type without assuming a non-core model API.
+	 *
+	 * Multisite Ultimate's Payment model does not currently expose
+	 * get_transaction_type(), although third-party payment implementations may.
+	 * The membership renewal hook provides the authoritative renewal signal.
+	 *
+	 * @since 1.0.2
+	 * @param \WP_Ultimo\Models\Payment $payment Payment model.
+	 * @return string Payment transaction type.
+	 */
+	protected function get_payment_transaction_type($payment) {
+
+		if (method_exists($payment, 'get_transaction_type')) {
+			return (string) $payment->get_transaction_type();
+		}
+
+		$transaction_type = (string) $payment->get_meta('transaction_type');
+
+		return $transaction_type ?: 'payment';
+	}
+
+	/**
 	 * Handle payment status transitions.
 	 *
 	 * Covers two cases:
@@ -144,18 +169,24 @@ class FluentAffiliate_Manager {
 	 *   - completed → refunded: mark existing commission as refunded.
 	 *
 	 * @since 1.0.0
-	 * @param string                    $new_status New payment status.
-	 * @param string                    $old_status Previous payment status.
-	 * @param \WP_Ultimo\Models\Payment $payment    The payment model instance.
+	 * @param string $old_status Previous payment status.
+	 * @param string $new_status New payment status.
+	 * @param int    $payment_id Payment ID.
 	 * @return void
 	 */
-	public function handle_payment_status_change($new_status, $old_status, $payment) {
+	public function handle_payment_status_change($old_status, $new_status, $payment_id) {
+
+		$payment = is_object($payment_id) ? $payment_id : wu_get_payment($payment_id);
+
+		if (! $payment) {
+			return;
+		}
 
 		if ('completed' === $new_status && 'pending' === $old_status) {
 			// Payment just completed — wu_payment_post_save may not re-fire, so handle here.
 			$membership = $payment->get_membership();
 			if ($membership) {
-				$transaction_type = $payment->get_transaction_type();
+				$transaction_type = $this->get_payment_transaction_type($payment);
 				if ('renewal' === $transaction_type) {
 					$this->fire_renewal_commission($payment, $membership);
 				} else {
@@ -170,13 +201,52 @@ class FluentAffiliate_Manager {
 	}
 
 	/**
+	 * Mark the latest completed membership payment as a recurring referral.
+	 *
+	 * Payment persistence creates the referral first. This authoritative renewal
+	 * event then reuses the payment reference, so the helper updates the existing
+	 * referral type without creating a duplicate.
+	 *
+	 * @since 1.0.2
+	 * @param string                              $expiration    New expiration date.
+	 * @param int                                 $membership_id Membership ID.
+	 * @param \WP_Ultimo\Models\Membership|false $membership    Membership model.
+	 * @return void
+	 */
+	public function handle_membership_renewal($expiration, $membership_id, $membership = false) {
+
+		$membership = $membership ?: wu_get_membership($membership_id);
+
+		if (! $membership) {
+			return;
+		}
+
+		$payments = wu_get_payments(
+			[
+				'membership_id' => $membership_id,
+				'status'        => 'completed',
+				'order_by'      => 'date_created',
+				'order'         => 'DESC',
+				'number'        => 1,
+			]
+		);
+
+		if (empty($payments)) {
+			return;
+		}
+
+		$this->fire_renewal_commission($payments[0], $membership);
+	}
+
+	/**
 	 * Capture affiliate reference at initial signup and fire first commission.
 	 *
 	 * Checks (in order):
 	 *   1. Manually assigned affiliate on the membership meta.
-	 *   2. FluentAffiliate cookie (`fla_ref` or `fluent_affiliate_ref`).
-	 *   3. FluentAffiliate session data.
-	 *   4. User meta set by FluentAffiliate tracking.
+	 *   2. Affiliate data captured on the payment by a checkout integration.
+	 *   3. FluentAffiliate tracking cookie.
+	 *   4. FluentAffiliate session data.
+	 *   5. User meta set by FluentAffiliate tracking.
 	 *
 	 * If an affiliate is found, stores it on the membership and fires a commission.
 	 *
@@ -233,9 +303,10 @@ class FluentAffiliate_Manager {
 	 *
 	 * Priority order:
 	 *   1. Manually assigned affiliate in membership meta.
-	 *   2. FluentAffiliate cookie (`fla_ref` or `fluent_affiliate_ref`).
-	 *   3. FluentAffiliate session variable.
-	 *   4. User meta set by FluentAffiliate tracking (`_fla_affiliate_id`).
+	 *   2. Affiliate data captured on the payment by a checkout integration.
+	 *   3. FluentAffiliate tracking cookie (`f_aff`).
+	 *   4. FluentAffiliate session variable.
+	 *   5. User meta set by FluentAffiliate tracking (`_fla_affiliate_id`).
 	 *
 	 * @since 1.0.0
 	 * @param \WP_Ultimo\Models\Membership $membership The membership model.
@@ -250,18 +321,30 @@ class FluentAffiliate_Manager {
 			return $affiliate_id;
 		}
 
-		// 2. FluentAffiliate cookie — plugin uses 'fla_ref' as the primary cookie name.
-		$cookie_names = ['fla_ref', 'fluent_affiliate_ref', 'fa_ref'];
-		foreach ($cookie_names as $cookie_name) {
-			if (! empty($_COOKIE[ $cookie_name ])) {
-				$cookie_val = intval($_COOKIE[ $cookie_name ]); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-				if ($cookie_val > 0) {
-					return $cookie_val;
-				}
+		// 2. Payment meta captured by checkout integrations such as Fluent Forms.
+		if ($payment) {
+			$payment_affiliate_id = (int) $payment->get_meta(self::META_AFFILIATE_ID);
+			if ($payment_affiliate_id > 0) {
+				return $payment_affiliate_id;
 			}
 		}
 
-		// 3. Session variable (FluentAffiliate may store in session).
+		// 3. Resolve FluentAffiliate's signed tracking cookie through its own utility.
+		if (class_exists('FluentAffiliate\\App\\Helper\\Utility')) {
+			$cookie_affiliate = \FluentAffiliate\App\Helper\Utility::getCurrentCookieAffiliate();
+			if ($cookie_affiliate && 'active' === $cookie_affiliate->status) {
+				return (int) $cookie_affiliate->id;
+			}
+		}
+
+		// 4. Session variables from FluentAffiliate or a checkout integration.
+		if (session_id() && ! empty($_SESSION['wu_fluent_affiliate_data']['affiliate_id'])) {
+			$session_val = intval($_SESSION['wu_fluent_affiliate_data']['affiliate_id']);
+			if ($session_val > 0) {
+				return $session_val;
+			}
+		}
+
 		if (session_id() && ! empty($_SESSION['fluent_affiliate_id'])) {
 			$session_val = intval($_SESSION['fluent_affiliate_id']);
 			if ($session_val > 0) {
@@ -269,7 +352,7 @@ class FluentAffiliate_Manager {
 			}
 		}
 
-		// 4. User meta set by FluentAffiliate tracking.
+		// 5. User meta set by FluentAffiliate tracking.
 		$customer = $membership->get_customer();
 		if ($customer && $customer->get_user_id()) {
 			$user_id      = $customer->get_user_id();
@@ -304,6 +387,15 @@ class FluentAffiliate_Manager {
 	 * @return bool True on success.
 	 */
 	protected function create_commission($affiliate_id, $payment, $membership, $type = 'payment') {
+
+		$existing_commission = FluentAffiliate_Helper::get_commission_by_reference($payment->get_id(), 'wu_payment');
+		if ($existing_commission && 'renewal' !== $type) {
+			FluentAffiliate_Helper::log(
+				'Commission already exists for payment — skipping duplicate',
+				['payment_id' => $payment->get_id()]
+			);
+			return true;
+		}
 
 		$customer = $membership->get_customer();
 

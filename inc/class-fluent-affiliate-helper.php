@@ -3,14 +3,13 @@
  * FluentAffiliate Helper — API compatibility layer.
  *
  * Provides a stable interface for interacting with FluentAffiliate across
- * plugin versions. Attempts multiple API methods in order of preference.
+ * plugin versions. Uses FluentAffiliate's Referral API when available and
+ * retains the legacy Commission API as a fallback.
  *
  * Verified API surface (FluentAffiliate 1.x):
- *   - FluentAffiliate\App\Models\Affiliate  — Eloquent-style model
- *   - FluentAffiliate\App\Models\Commission — Eloquent-style model
- *   - FluentAffiliate\App\Services\CommissionService — service class
- *   - fluentAffiliate()                     — main plugin helper function
- *   - FLUENT_AFFILIATE_PLUGIN_FILE          — plugin constant
+ *   - FluentAffiliate\App\Models\Affiliate — Eloquent-style model
+ *   - FluentAffiliate\App\Models\Referral  — Eloquent-style model
+ *   - FluentAffiliate\App\Modules\Integrations\BaseConnector
  *
  * @package WP_Ultimo_FluentAffiliate
  * @subpackage Helpers
@@ -94,14 +93,16 @@ class FluentAffiliate_Helper {
 				if ($affiliate) {
 					$user_details = $affiliate->user_details ?? [];
 					$name         = $user_details['full_name'] ?? ($user_details['email'] ?? '');
-					$email        = $user_details['email'] ?? ($affiliate->email ?? '');
+					$email        = $user_details['email'] ?? ($affiliate->payment_email ?? '');
+
+					$rate_details = method_exists($affiliate, 'getRateDetails') ? $affiliate->getRateDetails() : [];
 
 					return [
 						'id'              => $affiliate->id,
 						'name'            => $name ?: $email,
 						'email'           => $email,
 						'status'          => $affiliate->status,
-						'commission_rate' => $affiliate->commission_rate ?? 0,
+						'commission_rate' => $rate_details['rate'] ?? ($affiliate->commission_rate ?? 0),
 					];
 				}
 			} catch (\Exception $e) {
@@ -133,7 +134,7 @@ class FluentAffiliate_Helper {
 				foreach ($records as $affiliate) {
 					$user_details = $affiliate->user_details ?? [];
 					$name         = $user_details['full_name'] ?? '';
-					$email        = $user_details['email'] ?? ($affiliate->email ?? '');
+					$email        = $user_details['email'] ?? ($affiliate->payment_email ?? '');
 					$display      = $name ? sprintf('%s (%s)', $name, $email) : $email;
 
 					$affiliates[ $affiliate->id ] = $display;
@@ -147,19 +148,41 @@ class FluentAffiliate_Helper {
 	}
 
 	/**
+	 * Get a FluentAffiliate connector configured for Multisite Ultimate payments.
+	 *
+	 * @since 1.0.2
+	 * @return object|false Connector instance or false when unavailable.
+	 */
+	private static function get_referral_connector() {
+
+		if (! class_exists('FluentAffiliate\\App\\Modules\\Integrations\\BaseConnector')) {
+			return false;
+		}
+
+		return new class() extends \FluentAffiliate\App\Modules\Integrations\BaseConnector {
+			/**
+			 * Configure the provider used for referral identity and native hooks.
+			 */
+			public function __construct() {
+				$this->provider = 'wu_payment';
+			}
+		};
+	}
+
+	/**
 	 * Create a commission record in FluentAffiliate.
 	 *
-	 * Attempts multiple API methods in order:
-	 *   1. fluentAffiliate()->createCommission()
-	 *   2. CommissionService::create()
-	 *   3. Commission::create() (direct model)
+	 * Uses FluentAffiliate's native Referral pipeline when available, including
+	 * affiliate/default rates, customer and visit association, native filters,
+	 * earnings recounts, and referral lifecycle actions. Older Commission APIs
+	 * remain as fallbacks for compatibility.
 	 *
 	 * @since 1.0.0
 	 * @param array $commission_data {
 	 *     Commission data.
 	 *
 	 *     @type int    $affiliate_id   Required. FluentAffiliate affiliate ID.
-	 *     @type float  $amount         Required. Commission amount.
+	 *     @type float  $amount         Required. Order total used to calculate commission.
 	 *     @type int    $reference_id   Required. WP Ultimo payment ID.
 	 *     @type string $reference_type Required. Fixed as 'wu_payment'.
 	 *     @type string $currency       Optional. Defaults to site currency.
@@ -169,7 +192,7 @@ class FluentAffiliate_Helper {
 	 *     @type int    $membership_id  Optional. Associated membership ID.
 	 *     @type string $type           Optional. 'payment' or 'renewal'.
 	 * }
-	 * @return int|false Commission ID on success, false on failure.
+	 * @return int|false Referral/commission ID on success, false on failure.
 	 */
 	public static function create_commission($commission_data) {
 
@@ -190,7 +213,7 @@ class FluentAffiliate_Helper {
 		// Apply defaults.
 		$commission_data = array_merge(
 			[
-				'status'      => 'pending',
+				'status'      => 'unpaid',
 				'currency'    => function_exists('wu_get_currency') ? wu_get_currency() : 'USD',
 				'description' => '',
 				'created_at'  => current_time('mysql'),
@@ -200,8 +223,106 @@ class FluentAffiliate_Helper {
 
 		$commission_id = false;
 
-		// Method 1: Direct FluentAffiliate API function.
-		if (function_exists('fluentAffiliate') && method_exists(fluentAffiliate(), 'createCommission')) {
+		// FluentAffiliate 1.x uses referrals for commission records.
+		if (
+			class_exists('FluentAffiliate\\App\\Models\\Referral')
+			&& class_exists('FluentAffiliate\\App\\Models\\Affiliate')
+		) {
+			try {
+				$existing = self::get_commission_by_reference(
+					$commission_data['reference_id'],
+					$commission_data['reference_type']
+				);
+
+				if ($existing) {
+					if ('renewal' === ($commission_data['type'] ?? '')) {
+						$referral = \FluentAffiliate\App\Models\Referral::find($existing['id']);
+						if ($referral && 'recurring_sale' !== $referral->type) {
+							$referral->type = 'recurring_sale';
+							$referral->save();
+						}
+					}
+
+					return (int) $existing['id'];
+				}
+
+				$affiliate = \FluentAffiliate\App\Models\Affiliate::find($commission_data['affiliate_id']);
+				$connector = self::get_referral_connector();
+
+				if ($affiliate && $connector) {
+					$order_total   = (float) $commission_data['amount'];
+					$customer_name = trim((string) ($commission_data['customer_name'] ?? ''));
+					$customer_data = [
+						'email'      => sanitize_email($commission_data['customer_email'] ?? ''),
+						'first_name' => $customer_name,
+						'last_name'  => '',
+					];
+					$order_data    = [
+						'referral_order_total' => $order_total,
+						'currency'             => $commission_data['currency'],
+						'items'                => [],
+					];
+					$referral_type = 'renewal' === ($commission_data['type'] ?? '') ? 'recurring_sale' : 'sale';
+
+					if ($customer_data['email']) {
+						$referral = $connector->createReferralForOrder(
+							$affiliate,
+							$customer_data,
+							$order_data,
+							[
+								'provider_id' => $commission_data['reference_id'],
+								'description' => $commission_data['description'],
+								'status'      => $commission_data['status'],
+								'type'        => $referral_type,
+								'skip_visit'  => 'recurring_sale' === $referral_type,
+							]
+						);
+					} else {
+						$commission_amount = $affiliate->getCommission($order_total, 'sale');
+						$commission_amount = apply_filters(
+							'fluent_affiliate/commission',
+							$commission_amount,
+							[
+								'affiliate'  => $affiliate,
+								'order_data' => $order_data,
+								'provider'   => 'wu_payment',
+							]
+						);
+
+						$referral = $connector->recordReferral(
+							[
+								'affiliate_id' => $affiliate->id,
+								'description'  => sanitize_text_field($commission_data['description']),
+								'status'       => $commission_data['status'],
+								'type'         => $referral_type,
+								'amount'       => $commission_amount,
+								'order_total'  => $order_total,
+								'currency'     => $commission_data['currency'],
+								'provider'     => 'wu_payment',
+								'provider_id'  => $commission_data['reference_id'],
+								'products'     => [],
+							]
+						);
+					}
+
+					if ($referral) {
+						$referral->provider_sub_id = (string) ($commission_data['membership_id'] ?? '');
+						$referral->settings        = [
+							'customer_name'  => $customer_name,
+							'customer_email' => $customer_data['email'],
+							'payment_type'   => $commission_data['type'] ?? 'payment',
+						];
+						$referral->save();
+						$commission_id = $referral->id;
+					}
+				}
+			} catch (\Throwable $e) {
+				self::log('Referral creation failed: ' . $e->getMessage());
+			}
+		}
+
+		// Legacy method 1: Direct FluentAffiliate API function.
+		if (! $commission_id && function_exists('fluentAffiliate') && method_exists(fluentAffiliate(), 'createCommission')) {
 			try {
 				$commission_id = fluentAffiliate()->createCommission($commission_data);
 			} catch (\Exception $e) {
@@ -209,7 +330,7 @@ class FluentAffiliate_Helper {
 			}
 		}
 
-		// Method 2: CommissionService.
+		// Legacy method 2: CommissionService.
 		if (! $commission_id && class_exists('FluentAffiliate\\App\\Services\\CommissionService')) {
 			try {
 				$service = new \FluentAffiliate\App\Services\CommissionService();
@@ -221,7 +342,7 @@ class FluentAffiliate_Helper {
 			}
 		}
 
-		// Method 3: Direct model insertion.
+		// Legacy method 3: Direct model insertion.
 		if (! $commission_id && class_exists('FluentAffiliate\\App\\Models\\Commission')) {
 			try {
 				$commission    = \FluentAffiliate\App\Models\Commission::create($commission_data);
@@ -267,6 +388,23 @@ class FluentAffiliate_Helper {
 	 */
 	public static function get_commission_by_reference($reference_id, $reference_type) {
 
+		if (class_exists('FluentAffiliate\\App\\Models\\Referral')) {
+			try {
+				$referral = \FluentAffiliate\App\Models\Referral::where('provider', $reference_type)
+					->where('provider_id', $reference_id)
+					->first();
+
+				if ($referral) {
+					$data                   = $referral->toArray();
+					$data['reference_id']   = $data['provider_id'];
+					$data['reference_type'] = $data['provider'];
+					return $data;
+				}
+			} catch (\Throwable $e) {
+				self::log('get_commission_by_reference referral error: ' . $e->getMessage());
+			}
+		}
+
 		if (class_exists('FluentAffiliate\\App\\Models\\Commission')) {
 			try {
 				$commission = \FluentAffiliate\App\Models\Commission::where('reference_id', $reference_id)
@@ -307,8 +445,35 @@ class FluentAffiliate_Helper {
 
 		$success = false;
 
-		// Method 1: Direct FluentAffiliate API.
-		if (function_exists('fluentAffiliate') && method_exists(fluentAffiliate(), 'updateCommission')) {
+		if (class_exists('FluentAffiliate\\App\\Models\\Referral')) {
+			try {
+				$referral  = \FluentAffiliate\App\Models\Referral::find($commission_id);
+				$connector = self::get_referral_connector();
+
+				if ($referral) {
+					if (in_array($status, ['cancelled', 'refunded'], true) && $connector) {
+						$connector->rejectReferral($referral);
+						$success = 'rejected' === $referral->status;
+					} elseif ('approved' === $status && $connector) {
+						$connector->markReferralAsUnpaid($referral);
+						$success = 'unpaid' === $referral->status;
+					} else {
+						$referral->status     = $status;
+						$referral->updated_at = current_time('mysql');
+						$success               = (bool) $referral->save();
+
+						if ($success && $referral->affiliate) {
+							$referral->affiliate->recountEarnings();
+						}
+					}
+				}
+			} catch (\Throwable $e) {
+				self::log('Referral status update failed: ' . $e->getMessage());
+			}
+		}
+
+		// Legacy method 1: Direct FluentAffiliate API.
+		if (! $success && function_exists('fluentAffiliate') && method_exists(fluentAffiliate(), 'updateCommission')) {
 			try {
 				$success = (bool) fluentAffiliate()->updateCommission($commission_id, ['status' => $status]);
 			} catch (\Exception $e) {
