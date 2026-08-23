@@ -63,6 +63,12 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 
 		$this->assertGreaterThan(
 			0,
+			has_action('wu_membership_post_renew', [$this->manager, 'handle_membership_renewal']),
+			'wu_membership_post_renew hook should be registered'
+		);
+
+		$this->assertGreaterThan(
+			0,
 			has_filter('wu_membership_options_sections', [$this->manager, 'add_membership_affiliate_section']),
 			'wu_membership_options_sections filter should be registered'
 		);
@@ -94,20 +100,39 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn(null);
-		$payment->method('get_transaction_type')->willReturn('new');
-
 		// Should not throw — just return early.
 		$this->manager->handle_payment_saved([], $payment);
 		$this->assertTrue(true); // Reached here without exception.
 	}
 
 	/**
-	 * Test handle_payment_saved routes renewal payments to fire_renewal_commission.
+	 * Test that checkout-captured payment meta is used for attribution.
+	 */
+	public function test_get_affiliate_id_from_payment_meta() {
+		$membership = $this->createMock(\WP_Ultimo\Models\Membership::class);
+		$membership->method('get_meta')
+			->with(FluentAffiliate_Manager::META_AFFILIATE_ID)
+			->willReturn(0);
+
+		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
+		$payment->method('get_meta')
+			->with(FluentAffiliate_Manager::META_AFFILIATE_ID)
+			->willReturn(55);
+
+		$reflection = new ReflectionClass($this->manager);
+		$method     = $reflection->getMethod('get_affiliate_id');
+		$method->setAccessible(true);
+
+		$this->assertEquals(55, $method->invoke($this->manager, $membership, $payment));
+	}
+
+	/**
+	 * Test handle_payment_saved routes completed payments to commission creation.
 	 *
-	 * Verifies that a completed renewal payment with a stored affiliate ID
+	 * Verifies that a completed payment with a stored affiliate ID
 	 * triggers commission creation.
 	 */
-	public function test_handle_payment_saved_routes_renewal() {
+	public function test_handle_payment_saved_routes_completed_payment() {
 		$membership = $this->createMock(\WP_Ultimo\Models\Membership::class);
 		$membership->method('get_meta')
 			->with(FluentAffiliate_Manager::META_AFFILIATE_ID)
@@ -117,7 +142,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
-		$payment->method('get_transaction_type')->willReturn('renewal');
+		$payment->method('get_meta')->with('transaction_type')->willReturn('payment');
 		$payment->method('get_id')->willReturn(100);
 		$payment->method('get_total')->willReturn(29.99);
 		$payment->method('get_currency')->willReturn('USD');
@@ -140,7 +165,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 
 		$this->assertNotNull($commission_data_received, 'Commission creation action should have fired');
 		$this->assertEquals(42, $commission_data_received['affiliate_id']);
-		$this->assertEquals('renewal', $commission_data_received['type']);
+		$this->assertEquals('payment', $commission_data_received['type']);
 		$this->assertEquals(100, $commission_data_received['reference_id']);
 		$this->assertEquals('wu_payment', $commission_data_received['reference_type']);
 	}
@@ -158,7 +183,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
-		$payment->method('get_transaction_type')->willReturn('renewal');
+		$payment->method('get_meta')->with('transaction_type')->willReturn('renewal');
 		$payment->method('get_id')->willReturn(101);
 
 		$commission_fired = false;
@@ -223,7 +248,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		);
 
 		// No commission exists in test env, so the action won't fire — but no exception either.
-		$this->manager->handle_payment_status_change('refunded', 'completed', $payment);
+		$this->manager->handle_payment_status_change('completed', 'refunded', $payment);
 
 		// Verify no exception was thrown.
 		$this->assertTrue(true);
@@ -247,7 +272,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
-		$payment->method('get_transaction_type')->willReturn('renewal');
+		$payment->method('get_meta')->with('transaction_type')->willReturn('renewal');
 		$payment->method('get_id')->willReturn(300);
 		$payment->method('get_total')->willReturn(49.99);
 		$payment->method('get_currency')->willReturn('USD');
