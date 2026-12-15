@@ -28,6 +28,30 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Payment mock that also exposes get_transaction_type().
+	 *
+	 * The core Payment model has no such method, so a plain createMock()
+	 * cannot configure it.
+	 *
+	 * @return \PHPUnit\Framework\MockObject\MockObject&\WP_Ultimo\Models\Payment
+	 */
+	protected function create_payment_with_transaction_type() {
+		$methods = array_filter(
+			get_class_methods(\WP_Ultimo\Models\Payment::class),
+			static function ($method) {
+				$reflection = new \ReflectionMethod(\WP_Ultimo\Models\Payment::class, $method);
+				return $reflection->isPublic() && ! $reflection->isStatic() && ! $reflection->isFinal() && ! $reflection->isConstructor() && 0 !== strpos($method, '__');
+			}
+		);
+
+		return $this->getMockBuilder(\WP_Ultimo\Models\Payment::class)
+			->disableOriginalConstructor()
+			->onlyMethods(array_values($methods))
+			->addMethods(['get_transaction_type'])
+			->getMock();
+	}
+
+	/**
 	 * Test that the manager singleton returns the same instance.
 	 */
 	public function test_singleton_returns_same_instance() {
@@ -94,7 +118,6 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn(null);
-		$payment->method('get_transaction_type')->willReturn('new');
 
 		// Should not throw — just return early.
 		$this->manager->handle_payment_saved([], $payment);
@@ -114,7 +137,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 			->willReturn(42);
 		$membership->method('get_id')->willReturn(1);
 
-		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
+		$payment = $this->create_payment_with_transaction_type();
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
 		$payment->method('get_transaction_type')->willReturn('renewal');
@@ -146,6 +169,35 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Test a completed payment from the core Payment model, which has no
+	 * get_transaction_type(): no exception, and the stored affiliate is credited.
+	 */
+	public function test_handle_payment_saved_without_transaction_type_api() {
+		$membership = $this->createMock(\WP_Ultimo\Models\Membership::class);
+		$membership->method('get_meta')->willReturn(42);
+		$membership->method('get_id')->willReturn(1);
+
+		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
+		$payment->method('get_status')->willReturn('completed');
+		$payment->method('get_membership')->willReturn($membership);
+		$payment->method('get_id')->willReturn(102);
+
+		$commission_data_received = null;
+		add_action(
+			'wu_fluentaffiliate_before_create_commission',
+			function ($data) use (&$commission_data_received) {
+				$commission_data_received = $data;
+			}
+		);
+
+		$this->manager->handle_payment_saved([], $payment);
+
+		$this->assertNotNull($commission_data_received, 'Commission creation action should have fired');
+		$this->assertEquals(42, $commission_data_received['affiliate_id']);
+		$this->assertEquals('payment', $commission_data_received['type']);
+	}
+
+	/**
 	 * Test that renewal commission is skipped when no affiliate ID is stored.
 	 */
 	public function test_renewal_commission_skipped_without_affiliate() {
@@ -155,7 +207,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 			->willReturn(0);
 		$membership->method('get_id')->willReturn(1);
 
-		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
+		$payment = $this->create_payment_with_transaction_type();
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
 		$payment->method('get_transaction_type')->willReturn('renewal');
@@ -244,7 +296,7 @@ class FluentAffiliate_Manager_Test extends WP_UnitTestCase {
 		$customer->method('get_display_name')->willReturn('Filter User');
 		$membership->method('get_customer')->willReturn($customer);
 
-		$payment = $this->createMock(\WP_Ultimo\Models\Payment::class);
+		$payment = $this->create_payment_with_transaction_type();
 		$payment->method('get_status')->willReturn('completed');
 		$payment->method('get_membership')->willReturn($membership);
 		$payment->method('get_transaction_type')->willReturn('renewal');

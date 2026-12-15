@@ -126,14 +126,33 @@ class FluentAffiliate_Manager {
 			return;
 		}
 
-		$transaction_type = $payment->get_transaction_type();
-
-		if ('renewal' === $transaction_type) {
+		if ('renewal' === $this->get_transaction_type($payment)) {
 			$this->fire_renewal_commission($payment, $membership);
 		} else {
 			// Initial payment: capture affiliate from FluentAffiliate tracking.
 			$this->capture_and_fire_initial_commission($payment, $membership);
 		}
+	}
+
+	/**
+	 * Get the payment's transaction type ('renewal', 'new', ...).
+	 *
+	 * The core Payment model has no get_transaction_type() method; its magic
+	 * __call() throws BadMethodCallException. Until core stores the type, an
+	 * unknown type takes the initial-payment path, which still credits the
+	 * affiliate stored on the membership (recorded as a payment commission).
+	 *
+	 * @since 1.0.1
+	 * @param \WP_Ultimo\Models\Payment $payment The payment model.
+	 * @return string Transaction type, or an empty string when unknown.
+	 */
+	protected function get_transaction_type($payment): string {
+
+		if (! method_exists($payment, 'get_transaction_type')) {
+			return '';
+		}
+
+		return (string) $payment->get_transaction_type();
 	}
 
 	/**
@@ -155,8 +174,7 @@ class FluentAffiliate_Manager {
 			// Payment just completed — wu_payment_post_save may not re-fire, so handle here.
 			$membership = $payment->get_membership();
 			if ($membership) {
-				$transaction_type = $payment->get_transaction_type();
-				if ('renewal' === $transaction_type) {
+				if ('renewal' === $this->get_transaction_type($payment)) {
 					$this->fire_renewal_commission($payment, $membership);
 				} else {
 					$this->capture_and_fire_initial_commission($payment, $membership);

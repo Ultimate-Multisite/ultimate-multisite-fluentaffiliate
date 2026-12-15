@@ -11,6 +11,7 @@
 	</php>
 	<testsuites>
 		<testsuite name="multisite-ultimate-fluentaffiliate_tests">
+			<directory suffix="-test.php">./tests/</directory>
 			<directory suffix="Test.php">./tests/</directory>
 		</testsuite>
 	</testsuites>
